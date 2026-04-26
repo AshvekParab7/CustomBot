@@ -4,6 +4,8 @@ import { Canvas } from '@react-three/fiber/native';
 import * as Speech from 'expo-speech';
 import { useGLTF, useAnimations } from '@react-three/drei';
 import * as THREE from 'three';
+const GEMINI_API_KEY = process.env.EXPO_PUBLIC_GEMINI_API_KEY;
+
 const originalLog = console.log;
 
 console.log = (...args) => {
@@ -129,56 +131,83 @@ export default function ChatScreen() {
   const [anim, setAnim] = useState<AnimState>('idle');
   const [avatarKey, setAvatarKey] = useState<AvatarKey>('Spiderman');
 
-  const handleSend = async () => {
-  if (!input.trim()) return;
 
+const getAIReply = async (message: string) => {
   try {
-    const response = await fetch('http://192.168.1.38:8000/api/chat/', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ message: input }),
+    const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Authorization": "Bearer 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",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: "openai/gpt-3.5-turbo",
+        messages: [
+          { role: "user", content: message }
+        ],
+      }),
     });
 
-    const text = await response.text();
-    console.log("RAW RESPONSE:", text);
+    const data = await res.json();
 
-    const data = JSON.parse(text);
+    console.log("FULL RESPONSE:", data);
 
-    setReply(data.reply);
-
-    // 🔥 FORCE TALKING ANIMATION FIRST
-    setAnim('talking');
-
-    // 🔥 STOP ANY PREVIOUS SPEECH
-    Speech.stop();
-
-    // 🔥 START SPEAKING
-    const voiceConfig =
-  avatarKey === "Robot"
-    ? {
-        pitch: 0.7,      // 🤖 robot deeper
-        rate: 0.85,
-        // voice: "robot_voice_id_here"
-      }
-    : {
-        pitch: 1.2,      // 🕷️ more energetic
-        rate: 1.05,
-        // voice: "spiderman_voice_id_here"
-      };
-
-Speech.speak(data.reply, {
-  ...voiceConfig,
-  onDone: () => setAnim('idle'),
-  onStopped: () => setAnim('idle'),
-});
-
-    setInput('');
+    return data.choices?.[0]?.message?.content || "No reply";
 
   } catch (err) {
     console.log("ERROR:", err);
-    setReply('Server error.');
-    setAnim('idle');
+    return "Error getting reply";
   }
+};
+
+
+  const handleSend = async () => {
+  if (!input.trim()) return;
+
+  // 🔥 STOP ANY PREVIOUS SPEECH FIRST
+  Speech.stop();
+
+  // 🔥 FORCE TALKING ANIMATION
+  setAnim('talking');
+
+  // 🔥 GET AI REPLY
+  const replyText = await getAIReply(input);
+
+  setReply(replyText);
+
+  // 🎭 VOICE SETTINGS
+  const voiceConfig =
+    avatarKey === "Robot"
+      ? { pitch: 0.65, rate: 1.15 }
+      : { pitch: 1.3, rate: 1.1 };
+
+  // 🔥 SAFETY TIMER (keeps animation running fully)
+  const estimatedDuration = Math.max(replyText.length * 60, 1500);
+  let fallbackTimer: any = setTimeout(() => {
+    setAnim('idle');
+  }, estimatedDuration);
+
+  // 🔥 SPEAK
+  Speech.speak(replyText, {
+    ...voiceConfig,
+
+    onDone: () => {
+      clearTimeout(fallbackTimer);
+      setAnim('idle');
+    },
+
+    onStopped: () => {
+      clearTimeout(fallbackTimer);
+      setAnim('idle');
+    },
+
+    onError: () => {
+      clearTimeout(fallbackTimer);
+      setAnim('idle');
+    },
+  });
+
+  setInput('');
 };
 
   return (
