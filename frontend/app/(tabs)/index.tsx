@@ -11,6 +11,8 @@ import {
   Easing,
   Dimensions,
   StatusBar,
+  ScrollView,
+  FlatList,
 } from 'react-native';
 import { Canvas } from '@react-three/fiber/native';
 import * as Speech from 'expo-speech';
@@ -27,6 +29,7 @@ console.log = (...args) => {
 };
 
 const { width: SW, height: SH } = Dimensions.get('window');
+const MAX_HISTORY = 20; // keep last 20 messages for context
 
 /* ═══════════════ TYPES ═══════════════ */
 type AvatarKey = 'Spiderman' | 'Robot';
@@ -34,6 +37,12 @@ type AnimState = 'idle' | 'talking';
 type AvatarConfig = {
   model: string; idle: string; talking: string;
   rotation: [number, number, number];
+};
+type Message = {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  timestamp: number;
 };
 
 /* ═══════════════ AVATARS ═══════════════ */
@@ -93,7 +102,7 @@ function Avatar({ animState, avatarKey }: { animState: AnimState; avatarKey: Ava
   useEffect(() => { return () => currentAction.current?.stop(); }, []);
 
   return (
-    <group position={[0, -1, 0]}>
+    <group position={[0, -1.1, 0]}>
       <primitive
         object={model.scene}
         scale={avatarKey === 'Robot' ? [0.5, 0.5, 0.5] : [1, 1, 1]}
@@ -211,6 +220,60 @@ function AvatarChip({
   );
 }
 
+/* ═══════════════ CHAT BUBBLE ═══════════════ */
+function ChatBubble({ message }: { message: Message }) {
+  const isUser = message.role === 'user';
+  const fadeAnim = useRef(new Animated.Value(0)).current;
+  const slideAnim = useRef(new Animated.Value(isUser ? 20 : -20)).current;
+
+  useEffect(() => {
+    Animated.parallel([
+      Animated.timing(fadeAnim, { toValue: 1, duration: 300, useNativeDriver: true }),
+      Animated.spring(slideAnim, { toValue: 0, useNativeDriver: true }),
+    ]).start();
+  }, []);
+
+  const time = new Date(message.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+  return (
+    <Animated.View
+      style={[
+        styles.bubbleRow,
+        isUser ? styles.bubbleRowUser : styles.bubbleRowAI,
+        { opacity: fadeAnim, transform: [{ translateX: slideAnim }] },
+      ]}
+    >
+      {!isUser && (
+        <View style={styles.aiBubbleTag}>
+          <View style={styles.aiBubbleDot} />
+        </View>
+      )}
+      <View style={[styles.bubble, isUser ? styles.bubbleUser : styles.bubbleAI]}>
+        {isUser ? (
+          <LinearGradient
+            colors={['rgba(0,245,255,0.12)', 'rgba(0,180,216,0.08)']}
+            style={StyleSheet.absoluteFillObject}
+          />
+        ) : (
+          <LinearGradient
+            colors={['rgba(124,58,237,0.12)', 'rgba(168,85,247,0.06)']}
+            style={StyleSheet.absoluteFillObject}
+          />
+        )}
+        <Text style={[styles.bubbleText, isUser ? styles.bubbleTextUser : styles.bubbleTextAI]}>
+          {message.content}
+        </Text>
+        <Text style={styles.bubbleTime}>{time}</Text>
+      </View>
+      {isUser && (
+        <View style={styles.userBubbleTag}>
+          <Text style={styles.userBubbleTagText}>YOU</Text>
+        </View>
+      )}
+    </Animated.View>
+  );
+}
+
 /* ═══════════════ MAIN SCREEN ═══════════════ */
 export default function ChatScreen() {
   const [input, setInput] = useState('');
@@ -218,11 +281,18 @@ export default function ChatScreen() {
   const [anim, setAnim] = useState<AnimState>('idle');
   const [avatarKey, setAvatarKey] = useState<AvatarKey>('Spiderman');
   const [isSending, setIsSending] = useState(false);
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [showChat, setShowChat] = useState(false);
   const inputRef = useRef<TextInput>(null);
   const replyOpacity = useRef(new Animated.Value(1)).current;
   const sendScale = useRef(new Animated.Value(1)).current;
+  const chatListRef = useRef<FlatList>(null);
 
-  const getAIReply = async (message: string) => {
+  // Build OpenRouter message history from our messages state
+  const buildHistory = (msgs: Message[]) =>
+    msgs.slice(-MAX_HISTORY).map(m => ({ role: m.role, content: m.content }));
+
+  const getAIReply = async (message: string, history: Message[]) => {
     try {
       const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
         method: 'POST',
@@ -232,7 +302,14 @@ export default function ChatScreen() {
         },
         body: JSON.stringify({
           model: 'openai/gpt-3.5-turbo',
-          messages: [{ role: 'user', content: message }],
+          messages: [
+            {
+              role: 'system',
+              content: `You are ${avatarKey === 'Robot' ? 'a futuristic robot AI' : 'Spider-Man AI assistant'}. Be helpful, witty, and stay in character. Keep replies concise (2-4 sentences max).`,
+            },
+            ...buildHistory(history),
+            { role: 'user', content: message },
+          ],
         }),
       });
       const data = await res.json();
@@ -251,18 +328,48 @@ export default function ChatScreen() {
 
   const handleSend = async () => {
     if (!input.trim() || isSending) return;
+    const userText = input.trim();
     setIsSending(true);
+    setInput('');
 
     Animated.sequence([
       Animated.timing(sendScale, { toValue: 0.9, duration: 80, useNativeDriver: true }),
       Animated.spring(sendScale, { toValue: 1, useNativeDriver: true }),
     ]).start();
 
+    // Add user message
+    const userMsg: Message = {
+      id: `u_${Date.now()}`,
+      role: 'user',
+      content: userText,
+      timestamp: Date.now(),
+    };
+    const updatedMessages = [...messages, userMsg];
+    setMessages(updatedMessages);
+
     Speech.stop();
     setAnim('talking');
     animateReply('Processing your signal…');
 
-    const replyText = await getAIReply(input);
+    // Add typing placeholder
+    const thinkingMsg: Message = {
+      id: `a_thinking_${Date.now()}`,
+      role: 'assistant',
+      content: '…',
+      timestamp: Date.now(),
+    };
+    setMessages([...updatedMessages, thinkingMsg]);
+
+    const replyText = await getAIReply(userText, updatedMessages);
+
+    // Replace thinking with real reply
+    const aiMsg: Message = {
+      id: `a_${Date.now()}`,
+      role: 'assistant',
+      content: replyText,
+      timestamp: Date.now(),
+    };
+    setMessages([...updatedMessages, aiMsg]);
     animateReply(replyText);
 
     const voiceConfig = avatarKey === 'Robot'
@@ -278,9 +385,22 @@ export default function ChatScreen() {
       onStopped: () => { clearTimeout(fallback); setAnim('idle'); setIsSending(false); },
       onError: () => { clearTimeout(fallback); setAnim('idle'); setIsSending(false); },
     });
-
-    setInput('');
   };
+
+  const handleReset = () => {
+    Speech.stop();
+    setMessages([]);
+    setAnim('idle');
+    setIsSending(false);
+    animateReply('Neural link established. I await your command.');
+  };
+
+  // Auto-scroll to bottom when messages change
+  useEffect(() => {
+    if (messages.length > 0) {
+      setTimeout(() => chatListRef.current?.scrollToEnd({ animated: true }), 100);
+    }
+  }, [messages]);
 
   return (
     <KeyboardAvoidingView
@@ -307,39 +427,67 @@ export default function ChatScreen() {
 
       {/* ── CANVAS ── */}
       <View style={styles.canvasWrapper}>
-  
-  {/* 🔥 CIRCLE CONTAINER */}
-  <View style={styles.avatarCircle}>
-    
-    {/* Glow */}
-    <View style={styles.glowRingOuter} />
-    <View style={styles.glowRingInner} />
-    <PulseRing active={anim === 'talking'} />
+        <View style={styles.avatarCircle}>
+          <View style={styles.glowRingOuter} />
+          <View style={styles.glowRingInner} />
+          <PulseRing active={anim === 'talking'} />
+          <View style={{ zIndex: 2 }}>
+            <Canvas
+              style={{ width: 240, height: 240 }}
+              camera={{ position: [0, 1.6, 4], fov: 45 }}
+            >
+              <ambientLight intensity={3} />
+              <directionalLight position={[2, 5, 5]} intensity={2} />
+              <pointLight position={[0, 3, 6]} intensity={1.5} />
+              <Suspense fallback={null}>
+                <Avatar animState={anim} avatarKey={avatarKey} />
+              </Suspense>
+            </Canvas>
+          </View>
+        </View>
 
-    {/* 🎯 CANVAS INSIDE CIRCLE */}
-    <View style={{ zIndex: 2 }}>
-    <Canvas
-  style={{ width: 240, height: 240 }}
-  camera={{ position: [0, 1.6, 4], fov: 45 }}
->
-      <ambientLight intensity={3} />
-      <directionalLight position={[2, 5, 5]} intensity={2} />
-      <pointLight position={[0, 3, 6]} intensity={1.5} />
+        {/* Badge */}
+        <View style={styles.nameBadge}>
+          <View style={[styles.statusDot, { backgroundColor: anim === 'talking' ? '#00f5ff' : '#7c3aed' }]} />
+          <Text style={styles.nameBadgeText}>{avatarKey.toUpperCase()}</Text>
+          <Text style={styles.statusText}>{anim === 'talking' ? 'SPEAKING' : 'STANDBY'}</Text>
+        </View>
 
-      <Suspense fallback={null}>
-        <Avatar animState={anim} avatarKey={avatarKey} />
-      </Suspense>
-    </Canvas></View>
+        {/* Chat toggle + count */}
+        {messages.length > 0 && (
+          <TouchableOpacity
+            style={styles.chatToggleBtn}
+            onPress={() => setShowChat(v => !v)}
+            activeOpacity={0.8}
+          >
+            <LinearGradient
+              colors={showChat ? ['#7c3aed', '#a855f7'] : ['rgba(0,245,255,0.15)', 'rgba(0,180,216,0.1)']}
+              style={StyleSheet.absoluteFillObject}
+            />
+            <Text style={styles.chatToggleText}>{showChat ? '▼ HIDE LOG' : `▲ CHAT LOG [${messages.length}]`}</Text>
+          </TouchableOpacity>
+        )}
+      </View>
 
-  </View>
-
-  {/* Badge */}
-  <View style={styles.nameBadge}>
-    <View style={[styles.statusDot, { backgroundColor: anim === 'talking' ? '#00f5ff' : '#7c3aed' }]} />
-    <Text style={styles.nameBadgeText}>{avatarKey.toUpperCase()}</Text>
-    <Text style={styles.statusText}>{anim === 'talking' ? 'SPEAKING' : 'STANDBY'}</Text>
-  </View>
-</View>
+      {/* ── CHAT LOG (expandable above panel) ── */}
+      {showChat && messages.length > 0 && (
+        <View style={styles.chatLogWrapper}>
+          <LinearGradient
+            colors={['rgba(4,5,15,0)', 'rgba(4,5,15,0.95)']}
+            style={styles.chatFadeTop}
+            pointerEvents="none"
+          />
+          <FlatList
+            ref={chatListRef}
+            data={messages}
+            keyExtractor={m => m.id}
+            renderItem={({ item }) => <ChatBubble message={item} />}
+            contentContainerStyle={styles.chatListContent}
+            showsVerticalScrollIndicator={false}
+            onContentSizeChange={() => chatListRef.current?.scrollToEnd({ animated: true })}
+          />
+        </View>
+      )}
 
       {/* ── BOTTOM PANEL ── */}
       <BlurView intensity={30} tint="dark" style={styles.panel}>
@@ -355,12 +503,23 @@ export default function ChatScreen() {
           style={styles.panelTopLine}
         />
 
-        {/* Avatar selector */}
+        {/* Avatar selector + Reset button */}
         <View style={styles.selectorRow}>
-          <Text style={styles.selectorLabel}>SELECT AVATAR</Text>
-          <View style={styles.chips}>
-            <AvatarChip label="Spiderman" emoji="🕷️" selected={avatarKey === 'Spiderman'} onPress={() => setAvatarKey('Spiderman')} />
-            <AvatarChip label="Robot" emoji="🤖" selected={avatarKey === 'Robot'} onPress={() => setAvatarKey('Robot')} />
+          <View style={styles.selectorRight}>
+            <View style={styles.chips}>
+              <AvatarChip label="Spiderman" emoji="🕷️" selected={avatarKey === 'Spiderman'} onPress={() => setAvatarKey('Spiderman')} />
+              <AvatarChip label="Robot" emoji="🤖" selected={avatarKey === 'Robot'} onPress={() => setAvatarKey('Robot')} />
+            </View>
+            {messages.length > 0 && (
+              <TouchableOpacity onPress={handleReset} style={styles.resetBtn} activeOpacity={0.8}>
+                <LinearGradient
+                  colors={['rgba(239,68,68,0.18)', 'rgba(220,38,38,0.1)']}
+                  style={StyleSheet.absoluteFillObject}
+                />
+                <Text style={styles.resetIcon}>↺</Text>
+                <Text style={styles.resetLabel}>RESET</Text>
+              </TouchableOpacity>
+            )}
           </View>
         </View>
 
@@ -374,7 +533,7 @@ export default function ChatScreen() {
             <WaveformBars active={anim === 'talking'} />
             <Text style={styles.replyHeaderLabel}>NEURAL OUTPUT</Text>
           </View>
-          <Animated.Text style={[styles.replyText, { opacity: replyOpacity }]} numberOfLines={4}>
+          <Animated.Text style={[styles.replyText, { opacity: replyOpacity }]} numberOfLines={3}>
             {reply}
           </Animated.Text>
         </View>
@@ -412,7 +571,9 @@ export default function ChatScreen() {
         </View>
 
         {/* Bottom label */}
-        <Text style={styles.footer}>POWERED BY OPENROUTER · GPT-3.5</Text>
+        <Text style={styles.footer}>
+          POWERED BY OPENROUTER · GPT-3.5 {messages.length > 0 ? `· ${Math.floor(messages.length / 2)} EXCHANGES` : ''}
+        </Text>
       </BlurView>
     </KeyboardAvoidingView>
   );
@@ -428,15 +589,15 @@ const styles = StyleSheet.create({
   gridLineV: { position: 'absolute', top: 0, bottom: 0, width: 1, backgroundColor: 'rgba(124,58,237,0.04)' },
 
   /* Canvas */
-  canvasWrapper: { flex: 1, alignItems: 'center', justifyContent: 'center' },
+  canvasWrapper: { alignItems: 'center', justifyContent: 'center', paddingTop: 12, paddingBottom: 8 },
   glowRingOuter: {
-    position: 'absolute',zIndex: 0, width: 240, height: 240, borderRadius: 120,
+    position: 'absolute', zIndex: 0, width: 240, height: 240, borderRadius: 120,
     backgroundColor: 'rgba(0,245,255,0.03)',
     shadowColor: '#00f5ff', shadowOffset: { width: 0, height: 0 }, shadowOpacity: 0.8, shadowRadius: 60,
     elevation: 20,
   },
   glowRingInner: {
-    position: 'absolute',zIndex: 0, width: 160, height: 160, borderRadius: 80,
+    position: 'absolute', zIndex: 0, width: 160, height: 160, borderRadius: 80,
     backgroundColor: 'rgba(124,58,237,0.05)',
     shadowColor: '#7c3aed', shadowOffset: { width: 0, height: 0 }, shadowOpacity: 0.6, shadowRadius: 40,
   },
@@ -444,44 +605,154 @@ const styles = StyleSheet.create({
     position: 'absolute', width: 200, height: 200, borderRadius: 100,
     borderWidth: 1.5, borderColor: '#00f5ff',
   },
+  avatarCircle: {
+    width: 240, height: 240, borderRadius: 120,
+    overflow: 'hidden',
+    alignItems: 'center', justifyContent: 'center',
+    position: 'relative',
+    marginTop: 30,
+  },
   nameBadge: {
-    position: 'absolute', bottom: 16, flexDirection: 'row',
-    alignItems: 'center', gap: 6,
+    flexDirection: 'row', alignItems: 'center', gap: 6,
     backgroundColor: 'rgba(4,5,15,0.7)',
     borderWidth: 1, borderColor: 'rgba(0,245,255,0.18)',
     paddingHorizontal: 14, paddingVertical: 6, borderRadius: 20,
+    marginTop: 10,
   },
-  avatarCircle: {
-  width: 240,
-  height: 240,
-  borderRadius: 120,
-  overflow: 'hidden',   // 🔥 THIS MAKES IT A CIRCLE
-  alignItems: 'center',
-  justifyContent: 'center',
-  position: 'relative',
-},
   statusDot: { width: 6, height: 6, borderRadius: 3 },
-  nameBadgeText: { color: '#e0e8ff', fontFamily: Platform.OS === 'ios' ? 'Courier New' : 'monospace', fontSize: 12, letterSpacing: 3, fontWeight: '700' },
-  statusText: { color: '#00f5ff', fontFamily: Platform.OS === 'ios' ? 'Courier New' : 'monospace', fontSize: 9, letterSpacing: 2, opacity: 0.7 },
+  nameBadgeText: {
+    color: '#e0e8ff',
+    fontFamily: Platform.OS === 'ios' ? 'Courier New' : 'monospace',
+    fontSize: 12, letterSpacing: 3, fontWeight: '700',
+  },
+  statusText: {
+    color: '#00f5ff',
+    fontFamily: Platform.OS === 'ios' ? 'Courier New' : 'monospace',
+    fontSize: 9, letterSpacing: 2, opacity: 0.7,
+  },
+
+  /* Chat toggle button */
+  chatToggleBtn: {
+    marginTop: 8, paddingHorizontal: 18, paddingVertical: 6,
+    borderRadius: 14, overflow: 'hidden',
+    borderWidth: 1, borderColor: 'rgba(0,245,255,0.2)',
+  },
+  chatToggleText: {
+    color: '#00f5ff',
+    fontFamily: Platform.OS === 'ios' ? 'Courier New' : 'monospace',
+    fontSize: 9, letterSpacing: 2,
+  },
+
+  /* Chat log */
+  chatLogWrapper: {
+    alignSelf: 'center',
+    flex: 1,
+    width: '90%',
+    minHeight: 90,
+    maxHeight: SH * 0.22,
+  },
+  chatFadeTop: {
+    position: 'absolute', top: 0, left: 0, right: 0, height: 24, zIndex: 1,
+  },
+  chatListContent: {
+    paddingHorizontal: 14, paddingBottom: 8, paddingTop: 8, gap: 8,
+  },
+
+  /* Chat bubbles */
+  bubbleRow: {
+    flexDirection: 'row', alignItems: 'flex-end', marginBottom: 4,
+  },
+  bubbleRowUser: { justifyContent: 'flex-end' },
+  bubbleRowAI: { justifyContent: 'flex-start' },
+  bubble: {
+    maxWidth: SW * 0.68, borderRadius: 16, overflow: 'hidden',
+    paddingHorizontal: 12, paddingVertical: 9,
+    borderWidth: 1,
+  },
+  bubbleUser: {
+    borderColor: 'rgba(0,245,255,0.25)',
+    borderBottomRightRadius: 4,
+  },
+  bubbleAI: {
+    borderColor: 'rgba(124,58,237,0.3)',
+    borderBottomLeftRadius: 4,
+  },
+  bubbleText: {
+    fontSize: 13, lineHeight: 19,
+    fontFamily: Platform.OS === 'ios' ? 'Georgia' : 'serif',
+  },
+  bubbleTextUser: { color: '#d0f0ff' },
+  bubbleTextAI: { color: '#c8c0f5' },
+  bubbleTime: {
+    fontSize: 8, marginTop: 4, opacity: 0.4,
+    fontFamily: Platform.OS === 'ios' ? 'Courier New' : 'monospace',
+    color: '#8899bb',
+    letterSpacing: 1,
+  },
+  aiBubbleTag: {
+    width: 8, height: 8, borderRadius: 4,
+    backgroundColor: '#7c3aed',
+    marginRight: 6, marginBottom: 10,
+  },
+  aiBubbleDot: {
+    width: 4, height: 4, borderRadius: 2,
+    backgroundColor: '#a855f7',
+    margin: 2,
+  },
+  userBubbleTag: {
+    marginLeft: 6, marginBottom: 10,
+    paddingHorizontal: 5, paddingVertical: 2,
+    borderRadius: 4,
+    backgroundColor: 'rgba(0,245,255,0.1)',
+    borderWidth: 1, borderColor: 'rgba(0,245,255,0.2)',
+  },
+  userBubbleTagText: {
+    color: '#00f5ff', fontSize: 7,
+    fontFamily: Platform.OS === 'ios' ? 'Courier New' : 'monospace',
+    letterSpacing: 1,
+  },
 
   /* Panel */
+  /* Panel */
   panel: {
-    borderTopLeftRadius: 28, borderTopRightRadius: 28,
-    overflow: 'hidden', padding: 20, gap: 14,
+    position: 'absolute', // 1. Fixed relative to the parent (root)
+    bottom: 0,            // 2. Anchors it to the very bottom
+    left: 0,              // 3. Ensures it spans full width
+    right: 0,             // 4. Ensures it spans full width
+    
+    borderTopLeftRadius: 28, 
+    borderTopRightRadius: 28,
+    overflow: 'hidden', 
+    padding: 16, 
+    // Extra padding for iOS home indicator (notch)
+    paddingBottom: Platform.OS === 'ios' ? 20 : 20, 
+    gap: 10,
+    
+    // Recommended: Add a background color or Blur so the 3D 
+    // content/grid behind it doesn't make the text hard to read.
+    backgroundColor: 'rgba(4, 5, 15, 0.95)', 
+    borderTopWidth: 1,
+    borderColor: 'rgba(0, 245, 255, 0.1)',
   },
   panelTopLine: { position: 'absolute', top: 0, left: 0, right: 0, height: 1 },
 
   /* Selector */
-  selectorRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  selectorRow: {
+    flexDirection: 'row', alignItems: 'center',
+    justifyContent: 'space-between',
+  },
   selectorLabel: {
     color: 'rgba(0,245,255,0.45)',
     fontFamily: Platform.OS === 'ios' ? 'Courier New' : 'monospace',
     fontSize: 9, letterSpacing: 3,
   },
-  chips: { flexDirection: 'row', gap: 8 },
+  selectorRight: {
+    flexDirection: 'row', alignItems: 'center', gap: 8,
+  },
+  chips: { flexDirection: 'row', gap: 6 },
   chip: {
-    flexDirection: 'row', alignItems: 'center', gap: 6,
-    paddingHorizontal: 14, paddingVertical: 8, borderRadius: 14,
+    flexDirection: 'row', alignItems: 'center', gap: 5,
+    paddingHorizontal: 10, paddingVertical: 7, borderRadius: 12,
     borderWidth: 1, borderColor: 'rgba(124,58,237,0.35)',
     backgroundColor: 'rgba(124,58,237,0.08)',
   },
@@ -489,10 +760,11 @@ const styles = StyleSheet.create({
     borderColor: '#00f5ff',
     backgroundColor: 'rgba(0,245,255,0.12)',
   },
-  chipEmoji: { fontSize: 14 },
+  chipEmoji: { fontSize: 13 },
   chipLabel: {
-    color: '#6b7db3', fontFamily: Platform.OS === 'ios' ? 'Courier New' : 'monospace',
-    fontSize: 11, letterSpacing: 1, fontWeight: '600',
+    color: '#6b7db3',
+    fontFamily: Platform.OS === 'ios' ? 'Courier New' : 'monospace',
+    fontSize: 10, letterSpacing: 1, fontWeight: '600',
   },
   chipLabelActive: { color: '#e0f8ff' },
   chipDot: {
@@ -501,12 +773,27 @@ const styles = StyleSheet.create({
     shadowColor: '#00f5ff', shadowOffset: { width: 0, height: 0 }, shadowOpacity: 1, shadowRadius: 4,
   },
 
+  /* Reset button */
+  resetBtn: {
+    flexDirection: 'row', alignItems: 'center', gap: 4,
+    paddingHorizontal: 10, paddingVertical: 7, borderRadius: 12,
+    overflow: 'hidden',
+    borderWidth: 1, borderColor: 'rgba(239,68,68,0.35)',
+    marginRight: -6,
+  },
+  resetIcon: { color: '#ff6b6b', fontSize: 13 },
+  resetLabel: {
+    color: '#ff6b6b',
+    fontFamily: Platform.OS === 'ios' ? 'Courier New' : 'monospace',
+    fontSize: 9, letterSpacing: 2, fontWeight: '700',
+  },
+
   /* Reply */
   replyBox: {
     borderRadius: 16, overflow: 'hidden',
     borderWidth: 1, borderColor: 'rgba(0,245,255,0.12)',
-    padding: 16, gap: 10,
-    minHeight: 90,
+    padding: 12, gap: 8,
+    minHeight: 80,
   },
   replyHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   replyHeaderLabel: {
@@ -517,23 +804,20 @@ const styles = StyleSheet.create({
   replyText: {
     color: '#c8d8ff',
     fontFamily: Platform.OS === 'ios' ? 'Georgia' : 'serif',
-    fontSize: 15, lineHeight: 22,
+    fontSize: 14, lineHeight: 20,
   },
 
   /* Waveform */
   waveformContainer: { flexDirection: 'row', alignItems: 'center', gap: 3, height: 20 },
-  waveBar: {
-    width: 3, height: 18, borderRadius: 2,
-    backgroundColor: '#7c3aed88',
-  },
+  waveBar: { width: 3, height: 18, borderRadius: 2, backgroundColor: '#7c3aed88' },
 
   /* Input */
-  inputRow: { flexDirection: 'row', gap: 12, alignItems: 'center' },
+  inputRow: { flexDirection: 'row', gap: 10, alignItems: 'center' },
   inputWrap: {
     flex: 1, flexDirection: 'row', alignItems: 'center',
     borderRadius: 14, overflow: 'hidden',
     borderWidth: 1, borderColor: 'rgba(0,245,255,0.18)',
-    paddingHorizontal: 14, paddingVertical: 12,
+    paddingHorizontal: 12, paddingVertical: 11,
   },
   inputPrefix: {
     color: '#00f5ff', opacity: 0.6,
@@ -546,15 +830,13 @@ const styles = StyleSheet.create({
     fontSize: 14,
   },
   sendBtn: {
-    width: 52, height: 52, borderRadius: 16,
+    width: 48, height: 48, borderRadius: 14,
     overflow: 'hidden', alignItems: 'center', justifyContent: 'center',
     shadowColor: '#00f5ff', shadowOffset: { width: 0, height: 0 }, shadowOpacity: 0.6, shadowRadius: 12,
     elevation: 8,
   },
-  sendBtnActive: {
-    shadowColor: '#7c3aed', shadowOpacity: 0.8,
-  },
-  sendIcon: { fontSize: 20 },
+  sendBtnActive: { shadowColor: '#7c3aed', shadowOpacity: 0.8 },
+  sendIcon: { fontSize: 18 },
 
   /* Footer */
   footer: {
